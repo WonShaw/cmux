@@ -51,6 +51,14 @@ struct TerminalLinkOpenCoordinator {
     }
 
     /// Opens a terminal link according to the source terminal and URL policy.
+    ///
+    /// Ghostty calls this from its `open_url` action while it still holds the
+    /// surface's renderer mutex, so nothing here may block or run a nested
+    /// event loop: prompts and new panels are deferred until the callback has
+    /// returned. When the action reports `false`, Ghostty falls back to
+    /// running `/usr/bin/open` on the raw link itself, which would bypass
+    /// ``SystemOpenSafetyPolicy`` and any declined prompt, so every terminal
+    /// link is reported as handled, including ones deliberately not opened.
     @discardableResult
     func open(_ request: TerminalLinkOpenRequest) -> Bool {
         log("link.openURL raw=\(request.rawValue)")
@@ -106,7 +114,7 @@ struct TerminalLinkOpenCoordinator {
 
         guard let target = resolveTerminalOpenURLTarget(normalizedOpenURLString) else {
             log("link.openURL resolve failed")
-            return false
+            return true
         }
 
         #if DEBUG
@@ -172,18 +180,52 @@ struct TerminalLinkOpenCoordinator {
         return container?.terminalLinkWorkingDirectory(for: sourcePanelId)
     }
 
+    /// Opens a URL outside cmux. Always returns `true`; see ``open(_:)``.
     private func openExternally(_ url: URL, reason: String) -> Bool {
         if url.isFileURL {
             log("link.openURL opening file via preferred-editor seam reason=\(reason) url=\(url)")
             fileOpen.open(url)
             return true
         }
-        guard SystemOpenSafetyPolicy.isDirectlyOpenable(url) || confirmExternalOpen(url) else {
-            log("link.openURL declined scheme=\(url.scheme ?? "") url=\(url)")
-            return false
+        if SystemOpenSafetyPolicy.isDirectlyOpenable(url) {
+            log("link.openURL opening externally reason=\(reason) url=\(url)")
+            if !externalOpen(url) {
+                log("link.openURL external open failed url=\(url)")
+            }
+            return true
         }
-        log("link.openURL opening externally reason=\(reason) url=\(url)")
-        return externalOpen(url)
+        // A path that did not resolve to a local file (missing, an ssh
+        // session, `name.swift:12`) parses as a URL with no scheme or with
+        // the file name as its scheme. It is not a link to another app.
+        guard url.scheme != nil, !looksLikeUnresolvedFileLocation(url) else {
+            log("link.openURL ignored unresolved path url=\(url)")
+            return true
+        }
+        log("link.openURL confirming scheme=\(url.scheme ?? "") reason=\(reason) url=\(url)")
+        deferOperation { [self] in
+            guard confirmExternalOpen(url) else {
+                log("link.openURL declined scheme=\(url.scheme ?? "") url=\(url)")
+                return
+            }
+            log("link.openURL opening externally after confirmation url=\(url)")
+            if !externalOpen(url) {
+                log("link.openURL external open failed url=\(url)")
+            }
+        }
+        return true
+    }
+
+    /// Whether `url` is really a relative `file:line[:column]` reference that
+    /// `URL(string:)` read as a scheme, such as `main.swift:12:5`. Real URL
+    /// schemes do not have a file extension followed by only line numbers.
+    private func looksLikeUnresolvedFileLocation(_ url: URL) -> Bool {
+        guard let scheme = url.scheme, scheme.contains(".") else { return false }
+        let specifier = url.absoluteString.dropFirst(scheme.count + 1)
+        let parts = specifier.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.allSatisfy { ("0"..."9").contains($0) }
+        }
     }
 
     /// Asks before handing a non-web URL (custom app schemes, `ssh:`, `smb:`,
