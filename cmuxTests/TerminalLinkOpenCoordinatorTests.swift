@@ -225,6 +225,101 @@ struct TerminalLinkOpenCoordinatorTests {
         #expect(fileOpener.opened.isEmpty)
     }
 
+    // MARK: - Ghostty open_url callback contract
+    //
+    // Ghostty calls `open()` from `Surface.processLinks` while it still holds
+    // the surface's renderer mutex, and when the callback returns false it
+    // falls back to running `/usr/bin/open <url>` itself. So the coordinator
+    // must (1) never block in a modal prompt inside the callback, or the app
+    // deadlocks, and (2) report every terminal link as handled, or Ghostty
+    // opens what the user declined and bypasses `SystemOpenSafetyPolicy`.
+
+    @Test("Custom-scheme links ask only after the Ghostty callback returns")
+    @MainActor
+    func customSchemeConfirmationIsDeferred() throws {
+        let url = try #require(URL(string: "vscode://file/tmp/project/main.swift"))
+        let harness = LinkOpenHarness(approve: true)
+        let coordinator = harness.makeCoordinator(defaults: makeDefaults())
+
+        let handled = coordinator.open(harness.request(url.absoluteString))
+
+        #expect(handled)
+        #expect(
+            harness.confirmations.isEmpty,
+            "A modal prompt inside Ghostty's open_url callback deadlocks on the renderer mutex."
+        )
+        #expect(harness.externallyOpened.isEmpty)
+
+        harness.runDeferred()
+
+        #expect(harness.confirmations == [url])
+        #expect(harness.externallyOpened == [url])
+    }
+
+    @Test("A declined custom-scheme link is still reported as handled")
+    @MainActor
+    func declinedCustomSchemeIsReportedHandled() throws {
+        let url = try #require(URL(string: "x-unknown-app://run?cmd=whoami"))
+        let harness = LinkOpenHarness(approve: false)
+        let coordinator = harness.makeCoordinator(defaults: makeDefaults())
+
+        let handled = coordinator.open(harness.request(url.absoluteString))
+        harness.runDeferred()
+
+        #expect(
+            handled,
+            "Returning false makes Ghostty run /usr/bin/open on the link the user declined."
+        )
+        #expect(harness.confirmations == [url])
+        #expect(harness.externallyOpened.isEmpty)
+    }
+
+    @Test(
+        "Unresolved file paths are ignored without a prompt",
+        arguments: [
+            "src/comux-missing-file.swift",
+            "comux-missing-file.swift:12",
+            "comux-missing-file.swift:12:5",
+        ]
+    )
+    @MainActor
+    func unresolvedPathIsIgnoredWithoutPrompt(rawValue: String) {
+        let harness = LinkOpenHarness(approve: true)
+        let coordinator = harness.makeCoordinator(defaults: makeDefaults())
+
+        let handled = coordinator.open(harness.request(rawValue))
+        harness.runDeferred()
+
+        #expect(handled)
+        #expect(harness.confirmations.isEmpty, "A path is not an app link; it must not prompt.")
+        #expect(harness.externallyOpened.isEmpty)
+        #expect(harness.fileOpener.opened.isEmpty)
+    }
+
+    @Test("An empty link is reported as handled")
+    @MainActor
+    func emptyLinkIsReportedHandled() {
+        let harness = LinkOpenHarness(approve: true)
+        let coordinator = harness.makeCoordinator(defaults: makeDefaults())
+
+        #expect(coordinator.open(harness.request("   ")))
+        harness.runDeferred()
+        #expect(harness.confirmations.isEmpty)
+        #expect(harness.externallyOpened.isEmpty)
+    }
+
+    @Test("A web link the system fails to open is still reported as handled")
+    @MainActor
+    func failedWebOpenIsReportedHandled() throws {
+        let url = try #require(URL(string: "https://example.com/unreachable"))
+        let harness = LinkOpenHarness(approve: true, externalOpenSucceeds: false)
+        let coordinator = harness.makeCoordinator(defaults: makeDefaults())
+
+        #expect(coordinator.open(harness.request(url.absoluteString)))
+        #expect(harness.externallyOpened == [url])
+        #expect(harness.confirmations.isEmpty)
+    }
+
     private func makeHTMLFixture(pathExtension: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("cmux-html-click-\(UUID().uuidString)", isDirectory: true)
@@ -246,5 +341,58 @@ private final class RecordingFileOpener: FileOpening {
 
     func open(_ url: URL) {
         opened.append(url)
+    }
+}
+
+/// Drives the coordinator the way Ghostty's open_url callback does: deferred
+/// work is queued instead of run, so a test can tell what happened inside the
+/// callback from what happened after it returned.
+@MainActor
+private final class LinkOpenHarness {
+    let approve: Bool
+    let externalOpenSucceeds: Bool
+    let fileOpener = RecordingFileOpener()
+    private(set) var confirmations: [URL] = []
+    private(set) var externallyOpened: [URL] = []
+    private var deferred: [@MainActor @Sendable () -> Void] = []
+
+    init(approve: Bool, externalOpenSucceeds: Bool = true) {
+        self.approve = approve
+        self.externalOpenSucceeds = externalOpenSucceeds
+    }
+
+    func makeCoordinator(defaults: UserDefaults) -> TerminalLinkOpenCoordinator {
+        TerminalLinkOpenCoordinator(
+            defaults: defaults,
+            containerResolver: { _, _ in nil },
+            externalOpen: { [self] url in
+                externallyOpened.append(url)
+                return externalOpenSucceeds
+            },
+            fileOpen: fileOpener,
+            confirmExternalOpen: { [self] url in
+                confirmations.append(url)
+                return approve
+            },
+            deferOperation: { [self] operation in
+                deferred.append(operation)
+            }
+        )
+    }
+
+    func request(_ rawValue: String) -> TerminalLinkOpenRequest {
+        TerminalLinkOpenRequest(
+            rawValue: rawValue,
+            sourceWorkspaceId: nil,
+            sourcePanelId: UUID(),
+            workingDirectory: nil
+        )
+    }
+
+    /// Runs the work queued during the callback, as the next main-queue turn would.
+    func runDeferred() {
+        while !deferred.isEmpty {
+            deferred.removeFirst()()
+        }
     }
 }

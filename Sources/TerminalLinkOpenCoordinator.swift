@@ -19,21 +19,35 @@ struct TerminalLinkOpenCoordinator {
     private let containerResolver: @MainActor (UUID?, UUID?) -> (any TerminalLinkOpenContainer)?
     private let externalOpen: @MainActor @Sendable (URL) -> Bool
     private let fileOpen: any FileOpening
+    private let confirmExternalOpen: @MainActor (URL) -> Bool
+    private let deferOperation: @MainActor (@escaping @MainActor @Sendable () -> Void) -> Void
 
     /// Creates a coordinator using the supplied routing collaborators.
     ///
     /// The production preferred-editor service is created at the point of
     /// opening so it always reads the current editor setting.
+    ///
+    /// - Parameters:
+    ///   - confirmExternalOpen: Asks the user before a non-web link is handed
+    ///     to another app. Defaults to a warning alert; tests pass a fake.
+    ///   - deferOperation: Runs work after Ghostty's `open_url` callback has
+    ///     returned. Defaults to the next main-queue turn; tests capture it.
     init(
         defaults: UserDefaults = .standard,
         containerResolver: (@MainActor (UUID?, UUID?) -> (any TerminalLinkOpenContainer)?)? = nil,
         externalOpen: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) },
-        fileOpen: (any FileOpening)? = nil
+        fileOpen: (any FileOpening)? = nil,
+        confirmExternalOpen: (@MainActor (URL) -> Bool)? = nil,
+        deferOperation: @escaping @MainActor (@escaping @MainActor @Sendable () -> Void) -> Void = { operation in
+            DispatchQueue.main.async { operation() }
+        }
     ) {
         self.defaults = defaults
         self.containerResolver = containerResolver ?? Self.resolveContainer
         self.externalOpen = externalOpen
         self.fileOpen = fileOpen ?? PreferredEditorService(defaults: defaults)
+        self.confirmExternalOpen = confirmExternalOpen ?? Self.confirmOpening
+        self.deferOperation = deferOperation
     }
 
     /// Opens a terminal link according to the source terminal and URL policy.
@@ -164,7 +178,7 @@ struct TerminalLinkOpenCoordinator {
             fileOpen.open(url)
             return true
         }
-        guard SystemOpenSafetyPolicy.isDirectlyOpenable(url) || confirmOpening(url) else {
+        guard SystemOpenSafetyPolicy.isDirectlyOpenable(url) || confirmExternalOpen(url) else {
             log("link.openURL declined scheme=\(url.scheme ?? "") url=\(url)")
             return false
         }
@@ -176,7 +190,7 @@ struct TerminalLinkOpenCoordinator {
     /// `x-apple...`) to Launch Services. Terminal output controls both the
     /// visible link text and its real target, so the real target is shown and
     /// Cancel is the default.
-    private func confirmOpening(_ url: URL) -> Bool {
+    private static func confirmOpening(_ url: URL) -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = String(
